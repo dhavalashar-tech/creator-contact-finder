@@ -28,6 +28,11 @@ CHANNEL_FILL = PatternFill("solid", fgColor="C6EFCE")  # green
 VIDEO_FILL = PatternFill("solid", fgColor="D9C8F0")  # purple
 MIN_VIDEOS = 3  # a contact must repeat in this many videos before it is trusted
 WORKERS = 8
+MODES = {  # choice shown in the app -> (read channel descriptions, read video descriptions)
+    "Both: channel + video descriptions": (True, True),
+    "Channel descriptions only (earlier way)": (True, False),
+    "Video descriptions only (new way)": (False, True),
+}
 
 EMAIL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._%+-]*@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}")
 AT = re.compile(r"\s*[\[({]\s*at\s*[\])}]\s*", re.I)
@@ -148,7 +153,7 @@ def load_rows(ws):
     return head
 
 
-def run(ws, key, progress=lambda done, total, label: None):
+def run(ws, key, progress=lambda done, total, label: None, channels=True, videos=True):
     """Fill blanks in ws. Returns a summary dict."""
     head = load_rows(ws)
     get = lambda r, c: ws.cell(r, head[c]).value
@@ -178,8 +183,8 @@ def run(ws, key, progress=lambda done, total, label: None):
             out["no_key"] += 1
             continue
         keys[r] = k
-        if "Checked" in note_of(r):
-            continue  # step 1 was done in an earlier run
+        if not channels or "Checked" in note_of(r):
+            continue  # step 1 is switched off, or was done in an earlier run
         (ids.setdefault(k[1], []) if k[0] == "id" else single.setdefault(k, [])).append(r)
 
     # ---- step 1: channel descriptions
@@ -229,7 +234,7 @@ def run(ws, key, progress=lambda done, total, label: None):
     try:
         batches = [list(ids)[i:i + 50] for i in range(0, len(ids), 50)]
         total, done = len(batches) + len(single), 0
-        label = "Step 1 of 2: channel descriptions"
+        label = "Channel descriptions"
         for b in batches:
             got = {i["id"]: i for i in call_api(key, id=",".join(b), maxResults=50)}
             for u in b:
@@ -243,7 +248,7 @@ def run(ws, key, progress=lambda done, total, label: None):
             progress(done, total, label)
 
         todo = {}
-        for r, k in keys.items():
+        for r, k in keys.items() if videos else ():
             if (get(r, "Email") and get(r, "Phone")) or get(r, "Video Lookup") or "not found" in note_of(r):
                 continue
             todo.setdefault(k, []).append(r)
@@ -260,7 +265,7 @@ def run(ws, key, progress=lambda done, total, label: None):
                         failed = failed or e
                 if failed:
                     raise failed
-                progress(i + len(chunk), len(jobs), "Step 2 of 2: video descriptions")
+                progress(i + len(chunk), len(jobs), "Video descriptions")
     except ApiError as e:
         out["error"] = str(e)  # keep everything found so far
     return out
@@ -274,6 +279,7 @@ def main():
     st.write("Fills blank emails and mobile numbers from public YouTube channel and video descriptions.")
     key = st.text_input("YouTube Data API key", type="password")
     up = st.file_uploader("Creator Master (.xlsx)", type="xlsx")
+    mode = st.radio("Where should it look?", list(MODES))
     if st.button("Find contacts", type="primary", disabled=not (key and up)):
         wb = openpyxl.load_workbook(up)
         if SHEET not in wb.sheetnames:
@@ -281,15 +287,18 @@ def main():
             return
         bar = st.progress(0.0)
         try:
-            res = run(wb[SHEET], key.strip(), lambda d, t, label: bar.progress(d / max(t, 1), f"{label} ({d} of {t})"))
+            res = run(wb[SHEET], key.strip(), lambda d, t, label: bar.progress(d / max(t, 1), f"{label} ({d} of {t})"),
+                      *MODES[mode])
         except ValueError as e:
             st.error(str(e))
             return
         buf = io.BytesIO()
         wb.save(buf)
-        st.session_state["result"] = (res, buf.getvalue())
+        st.session_state["result"] = (res, buf.getvalue(), mode)
     if "result" in st.session_state:
-        res, data = st.session_state["result"]
+        res, data, used = st.session_state["result"]
+        st.subheader("Result")
+        st.caption(f"Searched: {used}")
         if res["error"]:
             st.warning(res["error"] + " Download what was found, then upload that file to continue.")
         a, b = st.columns(2)
@@ -301,6 +310,7 @@ def main():
         st.caption(f"Channel descriptions checked for {res['checked']} creators, videos for {res['v_checked']}. "
                    f"{res['not_found']} channels not found. "
                    f"{res['no_key']} incomplete rows have no usable YouTube ID or handle.")
+        st.info("Your results are only in the file below. The file you uploaded is not changed.")
         st.download_button("Download updated Excel", data, "Creator_Master_Contacts_Filled.xlsx")
 
 
